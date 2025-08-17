@@ -26,10 +26,22 @@
 (define-constant ERR-DISTRIBUTION-ALREADY-PROCESSED (err u114))
 (define-constant ERR-NO-REVENUE-TO-DISTRIBUTE (err u115))
 (define-constant ERR-DISTRIBUTION-FAILED (err u116))
+(define-constant ERR-FESTIVAL-NOT-FOUND (err u117))
+(define-constant ERR-SUBMISSION-NOT-FOUND (err u118))
+(define-constant ERR-INVALID-FESTIVAL-DATA (err u119))
+(define-constant ERR-SUBMISSION-DEADLINE-PASSED (err u120))
+(define-constant ERR-FESTIVAL-ALREADY-EXISTS (err u121))
+(define-constant ERR-INVALID-AWARD-TYPE (err u122))
+(define-constant ERR-AWARD-ALREADY-RECORDED (err u123))
 (define-constant VOTING-PERIOD u144)
 (define-constant MIN-MEMBERSHIP-FEE u1000000)
 (define-constant PROPOSAL-DEPOSIT u500000)
 (define-constant MIN-REVENUE-REPORT u100000)
+(define-constant MIN-SUBMISSION-FEE u50000)
+(define-constant AWARD-POINTS-WINNER u100)
+(define-constant AWARD-POINTS-RUNNER-UP u50)
+(define-constant AWARD-POINTS-NOMINEE u25)
+(define-constant AWARD-POINTS-SELECTION u10)
 
 ;; data vars
 (define-data-var next-proposal-id uint u1)
@@ -37,6 +49,9 @@
 (define-data-var treasury-balance uint u0)
 (define-data-var next-revenue-id uint u1)
 (define-data-var total-revenue-distributed uint u0)
+(define-data-var next-festival-id uint u1)
+(define-data-var next-submission-id uint u1)
+(define-data-var total-festivals uint u0)
 
 ;; data maps
 (define-map members principal bool)
@@ -89,6 +104,57 @@
 
 (define-map project-total-revenue
   uint
+  uint
+)
+
+(define-map festivals
+  uint
+  {
+    name: (string-ascii 100),
+    location: (string-ascii 100),
+    submission-deadline: uint,
+    notification-date: uint,
+    submission-fee: uint,
+    prestige-level: uint,
+    active: bool,
+    created-by: principal
+  }
+)
+
+(define-map festival-submissions
+  uint
+  {
+    festival-id: uint,
+    proposal-id: uint,
+    submitter: principal,
+    submitted-at: uint,
+    status: uint,
+    submission-fee-paid: uint,
+    result: uint
+  }
+)
+
+(define-map festival-awards
+  { submission-id: uint, award-type: uint }
+  {
+    award-name: (string-ascii 100),
+    awarded-at: uint,
+    points-earned: uint
+  }
+)
+
+(define-map filmmaker-reputation
+  principal
+  {
+    total-points: uint,
+    total-submissions: uint,
+    total-awards: uint,
+    last-updated: uint
+  }
+)
+
+(define-map festival-name-registry
+  (string-ascii 100)
   uint
 )
 
@@ -469,4 +535,257 @@
   }
 )
 
+(define-public (create-festival (name (string-ascii 100)) (location (string-ascii 100)) (submission-deadline uint) (notification-date uint) (submission-fee uint) (prestige-level uint))
+  (let
+    (
+      (festival-id (var-get next-festival-id))
+      (current-block stacks-block-height)
+    )
+    (asserts! (is-dao-member tx-sender) ERR-NOT-MEMBER)
+    (asserts! (> submission-deadline current-block) ERR-SUBMISSION-DEADLINE-PASSED)
+    (asserts! (> notification-date submission-deadline) ERR-INVALID-FESTIVAL-DATA)
+    (asserts! (>= submission-fee MIN-SUBMISSION-FEE) ERR-INVALID-AMOUNT)
+    (asserts! (<= prestige-level u5) ERR-INVALID-FESTIVAL-DATA)
+    (asserts! (is-none (map-get? festival-name-registry name)) ERR-FESTIVAL-ALREADY-EXISTS)
+    (map-set festivals festival-id
+      {
+        name: name,
+        location: location,
+        submission-deadline: submission-deadline,
+        notification-date: notification-date,
+        submission-fee: submission-fee,
+        prestige-level: prestige-level,
+        active: true,
+        created-by: tx-sender
+      }
+    )
+    (map-set festival-name-registry name festival-id)
+    (var-set next-festival-id (+ festival-id u1))
+    (var-set total-festivals (+ (var-get total-festivals) u1))
+    (ok festival-id)
+  )
+)
+
+(define-public (submit-to-festival (festival-id uint) (proposal-id uint))
+  (let
+    (
+      (festival (unwrap! (map-get? festivals festival-id) ERR-FESTIVAL-NOT-FOUND))
+      (proposal (unwrap! (map-get? proposals proposal-id) ERR-PROPOSAL-NOT-FOUND))
+      (submission-id (var-get next-submission-id))
+      (current-block stacks-block-height)
+    )
+    (asserts! (is-eq tx-sender (get proposer proposal)) ERR-NOT-PROPOSER)
+    (asserts! (get funded proposal) ERR-PROJECT-NOT-FUNDED)
+    (asserts! (get active festival) ERR-FESTIVAL-NOT-FOUND)
+    (asserts! (<= current-block (get submission-deadline festival)) ERR-SUBMISSION-DEADLINE-PASSED)
+    (let
+      (
+        (submission-fee (get submission-fee festival))
+      )
+      (try! (stx-transfer? submission-fee tx-sender (as-contract tx-sender)))
+      (map-set festival-submissions submission-id
+        {
+          festival-id: festival-id,
+          proposal-id: proposal-id,
+          submitter: tx-sender,
+          submitted-at: current-block,
+          status: u1,
+          submission-fee-paid: submission-fee,
+          result: u0
+        }
+      )
+      (var-set next-submission-id (+ submission-id u1))
+      (var-set treasury-balance (+ (var-get treasury-balance) submission-fee))
+      (unwrap-panic (update-filmmaker-stats tx-sender u1 u0 u0))
+      (ok submission-id)
+    )
+  )
+)
+
+(define-public (update-submission-result (submission-id uint) (result uint))
+  (let
+    (
+      (submission (unwrap! (map-get? festival-submissions submission-id) ERR-SUBMISSION-NOT-FOUND))
+    )
+    (asserts! (is-eq tx-sender CONTRACT-OWNER) ERR-OWNER-ONLY)
+    (asserts! (<= result u4) ERR-INVALID-FESTIVAL-DATA)
+    (map-set festival-submissions submission-id (merge submission { result: result, status: u2 }))
+    (ok true)
+  )
+)
+
+(define-public (record-festival-award (submission-id uint) (award-type uint) (award-name (string-ascii 100)))
+  (let
+    (
+      (submission (unwrap! (map-get? festival-submissions submission-id) ERR-SUBMISSION-NOT-FOUND))
+      (current-block stacks-block-height)
+    )
+    (asserts! (is-eq tx-sender CONTRACT-OWNER) ERR-OWNER-ONLY)
+    (asserts! (<= award-type u4) ERR-INVALID-AWARD-TYPE)
+    (asserts! (is-none (map-get? festival-awards { submission-id: submission-id, award-type: award-type })) ERR-AWARD-ALREADY-RECORDED)
+    (let
+      (
+        (points-earned (get-award-points award-type))
+        (submitter (get submitter submission))
+      )
+      (map-set festival-awards { submission-id: submission-id, award-type: award-type }
+        {
+          award-name: award-name,
+          awarded-at: current-block,
+          points-earned: points-earned
+        }
+      )
+      (unwrap-panic (update-filmmaker-stats submitter u0 u1 points-earned))
+      (ok true)
+    )
+  )
+)
+
+(define-public (deactivate-festival (festival-id uint))
+  (let
+    (
+      (festival (unwrap! (map-get? festivals festival-id) ERR-FESTIVAL-NOT-FOUND))
+    )
+    (asserts! (or (is-eq tx-sender CONTRACT-OWNER) (is-eq tx-sender (get created-by festival))) ERR-OWNER-ONLY)
+    (map-set festivals festival-id (merge festival { active: false }))
+    (ok true)
+  )
+)
+
+(define-public (batch-submit-to-festivals (proposal-id uint) (festival-ids (list 10 uint)))
+  (let
+    (
+      (proposal (unwrap! (map-get? proposals proposal-id) ERR-PROPOSAL-NOT-FOUND))
+    )
+    (asserts! (is-eq tx-sender (get proposer proposal)) ERR-NOT-PROPOSER)
+    (asserts! (get funded proposal) ERR-PROJECT-NOT-FUNDED)
+    (map submit-to-single-festival festival-ids)
+    (ok true)
+  )
+)
+
+(define-private (submit-to-single-festival (festival-id uint))
+  (let
+    (
+      (festival (map-get? festivals festival-id))
+      (current-proposal-id (get funds-raised (unwrap! (map-get? proposals u1) ERR-PROPOSAL-NOT-FOUND)))
+    )
+    (match festival
+      fest
+      (if (and (get active fest) (<= stacks-block-height (get submission-deadline fest)))
+        (begin
+          (unwrap-panic (submit-to-festival festival-id current-proposal-id))
+          (ok true)
+        )
+        (ok false)
+      )
+      (ok false)
+    )
+  )
+)
+
+(define-private (get-award-points (award-type uint))
+  (if (is-eq award-type u1)
+    AWARD-POINTS-WINNER
+    (if (is-eq award-type u2)
+      AWARD-POINTS-RUNNER-UP
+      (if (is-eq award-type u3)
+        AWARD-POINTS-NOMINEE
+        AWARD-POINTS-SELECTION
+      )
+    )
+  )
+)
+
+(define-private (update-filmmaker-stats (filmmaker principal) (submissions-delta uint) (awards-delta uint) (points-delta uint))
+  (let
+    (
+      (current-stats (default-to { total-points: u0, total-submissions: u0, total-awards: u0, last-updated: u0 } (map-get? filmmaker-reputation filmmaker)))
+      (current-block stacks-block-height)
+    )
+    (map-set filmmaker-reputation filmmaker
+      {
+        total-points: (+ (get total-points current-stats) points-delta),
+        total-submissions: (+ (get total-submissions current-stats) submissions-delta),
+        total-awards: (+ (get total-awards current-stats) awards-delta),
+        last-updated: current-block
+      }
+    )
+    (ok true)
+  )
+)
+
+;; read only functions
+
+(define-read-only (get-festival (festival-id uint))
+  (map-get? festivals festival-id)
+)
+
+(define-read-only (get-festival-submission (submission-id uint))
+  (map-get? festival-submissions submission-id)
+)
+
+(define-read-only (get-festival-award (submission-id uint) (award-type uint))
+  (map-get? festival-awards { submission-id: submission-id, award-type: award-type })
+)
+
+(define-read-only (get-filmmaker-reputation (filmmaker principal))
+  (default-to { total-points: u0, total-submissions: u0, total-awards: u0, last-updated: u0 } (map-get? filmmaker-reputation filmmaker))
+)
+
+(define-read-only (get-festival-by-name (name (string-ascii 100)))
+  (match (map-get? festival-name-registry name)
+    festival-id
+    (map-get? festivals festival-id)
+    none
+  )
+)
+
+(define-read-only (get-project-festival-submissions (proposal-id uint))
+  (let
+    (
+      (proposal (map-get? proposals proposal-id))
+    )
+    (match proposal
+      prop
+      (ok (get funds-raised prop))
+      ERR-PROPOSAL-NOT-FOUND
+    )
+  )
+)
+
+(define-read-only (calculate-filmmaker-rank (filmmaker principal))
+  (let
+    (
+      (stats (get-filmmaker-reputation filmmaker))
+      (total-points (get total-points stats))
+      (total-submissions (get total-submissions stats))
+    )
+    (if (> total-submissions u0)
+      (some (/ total-points total-submissions))
+      none
+    )
+  )
+)
+
+(define-read-only (get-festival-stats)
+  {
+    total-festivals: (var-get total-festivals),
+    next-festival-id: (var-get next-festival-id),
+    next-submission-id: (var-get next-submission-id)
+  }
+)
+
+(define-read-only (is-festival-active (festival-id uint))
+  (match (map-get? festivals festival-id)
+    festival
+    (and (get active festival) (<= stacks-block-height (get submission-deadline festival)))
+    false
+  )
+)
+
 ;; private functions
+
+
+
+
